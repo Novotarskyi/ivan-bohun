@@ -84,6 +84,11 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
 # SPIRAM_MALLOC_ALWAYSINTERNAL=4096 sends the record buffers to PSRAM and keeps
 # the small ECC/bignum allocations - the handshake's hot path - internal.
 CONFIG_MBEDTLS_DEFAULT_MEM_ALLOC=y
+# 2026-11-04: N2's transmitter went mute for 12 h while its receiver worked (see
+# swarm.c, the radio self-probe). esp_wifi_set_ps(WIFI_PS_NONE) covers the
+# ASSOCIATED case only; this option lets an unassociated station modem-sleep
+# when receive goes idle. The fleet never associates and must never nap.
+CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=n
 # 2026-08-02: panic post-mortems land in flash (the coredump partition carved
 # from the unused assets region). Read back: GET :8443/coredump -> espcoredump.py.
 CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y

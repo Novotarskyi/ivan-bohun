@@ -12,14 +12,17 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "esp_wifi.h"
 #include "esp_now.h"
 #include "nvs.h"
 #include "esp_netif.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_idf_version.h"
 #include "esp_app_desc.h"
 #include "esp_system.h"
+#include "esp_attr.h"      /* RTC_NOINIT_ATTR: the radio abort cap survives our own reboots */
 #include "esp_heap_caps.h"
 #include "swarm_identity.h"
 #include "mask.h"
@@ -261,6 +264,8 @@ __attribute__((weak)) void blackbox_event(uint8_t kind, uint16_t code, const cha
  * a wedge, so the numbers still travel by radio when the wire cannot. */
 static volatile uint16_t s_pcb_active, s_pcb_tw, s_pcb_bound, s_pcb_listen;
 static volatile uint32_t s_tcpip_beat;   /* bumped inside count_pcbs_cb (tcpip thread) */
+static uint32_t s_tcpip_beat_seen, s_tcpip_stall;   /* the heartbeat task's view: beats seen, seconds without one */
+#define TCPIP_STALL_RECORD_S 3    /* a pause this long or longer is recorded when it ends */
 static void count_pcbs_cb(void *arg)
 {
     (void)arg;
@@ -303,6 +308,75 @@ __attribute__((weak)) const uint16_t *serve_err_counts(void)
     return none;
 }
 static uint32_t s_rx_dropped; /* radio frames rejected before the queue (junk or unledgered) */
+/* THE RADIO SELF-PROBE (bohun_radio_mute). The driver reports every unicast
+ * delivery; the heartbeat task tallies and judges once per window, and the
+ * recovery ladder (bohun_radio_ladder) decides what a mute verdict does. */
+#define RADIO_WINDOW_MS   10000  /* wall time per verdict - a slow round must not stretch detection */
+#define RADIO_REBOOT_CAP  2      /* mute-after-re-init reboots per power cycle - dead hardware must not boot-loop */
+#define RADIO_HEAL_S      600    /* this long healthy and the budget is forgiven */
+/* FIRE AND FORGET, attributed. Sends do not wait for their completion: with
+ * the lock below closing the queue race, a wait buys nothing, and v29-v32's
+ * per-frame wait let every heard-then-dead peer stretch the heartbeat round by
+ * its whole retry series (185-440 ms measured) - two to four members off for
+ * maintenance would have pushed live peers past the 3 s loss line. IDF's guide
+ * asks for one frame in flight so that callbacks are not misattributed; the
+ * callback here attributes each completion by its own destination address
+ * instead, and the outstanding count (accepted minus completed) shows a stall. */
+#define RADIO_RTC_MAGIC   0x52414431u   /* "RAD1": RTC noinit holds garbage after a power-on or a new image */
+#define RADIO_REINIT_GUARD_MS 15000     /* a re-init that has not returned by now is hung: reboot from the timer task */
+static volatile uint32_t s_tx_attempt, s_tx_ok, s_tx_fail, s_tx_err;   /* lifetime, this boot */
+static volatile uint32_t s_tx_accepted;      /* esp_now_send returned ESP_OK */
+static volatile int s_tx_last_err;           /* the last esp_now_send() refusal, for the record */
+static esp_timer_handle_t s_reinit_guard;    /* armed around radio_reinit: the rung must not hang in the task it rescues */
+static volatile uint32_t s_rx_frames;        /* frames the receive callback accepted */
+static volatile uint8_t s_heard_mask;        /* bit per member id: a frame from it arrived this boot */
+static volatile uint8_t s_acked_mask;        /* bit per member id: it acknowledged one of ours this boot (written by the send callback) */
+static volatile bool s_radio_mute;           /* declared mute: not a candidate, not serving */
+static uint32_t s_radio_mute_streak;         /* windows in a row judged mute */
+static volatile uint32_t s_radio_reinits;    /* full driver re-initialisations this boot */
+static RTC_NOINIT_ATTR uint32_t s_radio_reboots;        /* survives our own reboots... */
+static RTC_NOINIT_ATTR uint32_t s_radio_reboots_magic;  /* ...and is trusted only under this magic */
+/* FAULT INJECTION (admin, key-gated, RAM only). 1: every send refused as
+ * N1's were, cured by the re-init rung. 2: the same, surviving the re-init, so
+ * the reboot rung must act. 3 and 4 put the DRIVER itself into the two wedge
+ * states found in its code - the orphaned TX queue (3) and the lost ppTask
+ * signal 5 (4) - so the ladder is proven against the real fault, not a
+ * simulation of its symptom. */
+static volatile uint8_t s_radio_fault_test;
+
+/* THE ROOT CAUSE, and its fix. IDF v6.0.2's ESP-NOW path appends each frame to
+ * the driver's TX cache queue WITHOUT the lock its consumer holds: the frame
+ * constructor releases g_wifi_global_lock, then ieee80211_post_hmac_tx does
+ * `*tail = frame` (+0x41) and `tail = &frame->next` (+0x48) in OUR task, while
+ * the WiFi task's ieee80211_output_process, under the lock (+0x9e .. +0xbb),
+ * pops the head and resets `tail = &first` when it took the last frame (+0xaf).
+ * If that pop lands between our two writes, our frame hangs off a dequeued one,
+ * first stays NULL and tail points into the lost frame: every later frame is
+ * appended to nothing, its TX buffer never returns, and after the 32 dynamic
+ * TX buffers every send fails ESP_ERR_ESPNOW_NO_MEM - N1 on 2026-11-05, with
+ * the WiFi task idle on an empty queue in its coredump. esp_wifi_stop cannot
+ * repair it (ieee80211_empty_txq resets tail only inside a loop that never runs
+ * when first is NULL); esp_wifi_init can (ieee80211_output_init). Espressif
+ * fixed it upstream ("add wifi global lock when posting espnow action frames
+ * to hmac", esp32-wifi-lib 2fd7075d39 / a3f4898ec3), not yet on release/v6.0.
+ * We take the same lock around each esp_now_send, so producer and consumer
+ * exclude each other and the interleaving cannot happen. The one unlocked
+ * writer, ieee80211_output_init, runs only inside esp_wifi_init on the WiFi
+ * task, while this task is blocked in that call or does not exist yet.
+ * Deadlock-free by the code: every driver take of the lock is
+ * xSemaphoreTakeRecursive (esp_adapter.c mutex_lock_wrapper), so the
+ * constructor's own take nests; esp_now_send runs mt_send in this task, with
+ * no hand-off to the WiFi task; and the one wait under the lock whose releaser
+ * can itself want the lock - ROM pp_post's send of signal 5 to the WiFi task's
+ * 200-deep queue - is bounded at one tick, so no cycle outlives a tick. The
+ * lock is created once, by the first esp_wifi_init (before this task exists),
+ * and never deleted; it is read per send only defensively, and a NULL lock
+ * refuses the send instead of sending unlocked.
+ * ORDER: this lock, then esp_now_send's g_espnow_lock - the reverse of the
+ * stock API's order. Every esp_now_* call therefore stays in this task
+ * (swarm_start makes its calls before the task exists); a second calling
+ * task could deadlock. The symbol comes from the ROM linker script. */
+extern void *g_wifi_global_lock;
 
 /* Why this node last died: esp_reset_reason() is valid for the CURRENT boot
  * only - latch at startup, gossip forever. SW vs PANIC vs BROWNOUT vs
@@ -466,10 +540,13 @@ static void swarm_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, 
     /* two frame kinds share the door: the heartbeat, and the time beacon -
      * which must be exactly its own size, or it is junk wearing the magic */
     bool beacon = memcmp(data, "ACLT", 4) == 0 && len == (int)sizeof(time_frame_t);
-    if ((!beacon && memcmp(data, "ACLD", 4) != 0) || !swarm_member_by_mac(info->src_addr)) {
+    const swarm_member_t *from = swarm_member_by_mac(info->src_addr);
+    if ((!beacon && memcmp(data, "ACLD", 4) != 0) || !from) {
         s_rx_dropped++;
         return;
     }
+    s_rx_frames++;                               /* a frame from a ledgered peer: the receiver works */
+    s_heard_mask |= (uint8_t)(1u << (from->id & 7));   /* the only writer is this callback */
     hb_event_t ev;
     memcpy(ev.src_mac, info->src_addr, 6);
     ev.rssi = info->rx_ctrl ? info->rx_ctrl->rssi : 0;
@@ -484,11 +561,200 @@ static void swarm_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, 
     }
 }
 
+/* THE RADIO SELF-PROBE, tally side: one callback per unicast with the
+ * driver's verdict (ACKed or not), one counter per esp_now_send() refusal. */
+static void swarm_send_cb(const esp_now_send_info_t *info, esp_now_send_status_t status)
+{
+    if (status == ESP_NOW_SEND_SUCCESS) {
+        s_tx_ok++;
+        /* attributed by this frame's own destination, never by order */
+        const swarm_member_t *to = (info && info->des_addr) ? swarm_member_by_mac(info->des_addr) : NULL;
+        if (to) {
+            s_acked_mask |= (uint8_t)(1u << (to->id & 7));   /* the only writer is this callback */
+        }
+    } else {
+        s_tx_fail++;
+    }
+}
+
+/* One unicast, under the lock (see THE ROOT CAUSE above), fire and forget. */
+static void radio_send(const swarm_member_t *m, const void *data, size_t len)
+{
+    s_tx_attempt++;
+    if (s_radio_fault_test == 1 || s_radio_fault_test == 2) {   /* injected mute: refused as N1's sends were */
+        s_tx_err++;
+        s_tx_last_err = ESP_ERR_ESPNOW_NO_MEM;
+        return;
+    }
+    SemaphoreHandle_t wl = (SemaphoreHandle_t)g_wifi_global_lock;
+    if (!wl) {                                   /* unreachable once the driver is up: fail closed, never unlocked */
+        s_tx_err++;
+        s_tx_last_err = ESP_ERR_INVALID_STATE;
+        return;
+    }
+    xSemaphoreTakeRecursive(wl, portMAX_DELAY);
+    esp_err_t e = esp_now_send(m->base_mac, (const uint8_t *)data, len);
+    xSemaphoreGiveRecursive(wl);
+    if (e != ESP_OK) {
+        s_tx_err++;                              /* refused: nothing went in flight */
+        s_tx_last_err = (int)e;
+        return;
+    }
+    s_tx_accepted++;
+}
+
+/* THE DRIVER'S OWN STATE, read at a mute verdict and by the real-wedge drills.
+ * Layouts are private to the IDF release they were read from - v6.0.2, esp32s3:
+ * s_tx_cacheq = { first, tail } (ieee80211_output_init +0x1f/+0x21), a queued
+ * frame's next at +40 (post_hmac_tx +0x3b); pp_sig_cnt = one byte per ppTask
+ * signal (ROM pp_post); g_eb_list_desc = 20-byte entries, type 1 (TX) in use
+ * at +14 and limit at +16 (esf_buf_alloc_dynamic). Any other release compiles
+ * this out rather than reading the wrong bytes. */
+#if ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(6, 0, 2) && CONFIG_IDF_TARGET_ESP32S3
+#define RADIO_DRIVER_PEEK 1
+extern struct { void *first; void **tail; } s_tx_cacheq;
+extern uint8_t pp_sig_cnt[];
+extern uint8_t g_eb_list_desc[];
+static void *s_drill_orphan;                 /* drill 3: where the orphaned tail points */
+#define TX_POOL_IN_USE()  (*(volatile uint16_t *)(g_eb_list_desc + 20 + 14))
+#define TX_POOL_LIMIT()   (*(volatile uint16_t *)(g_eb_list_desc + 20 + 16))
+/* 'E' empty, 'Q' frames waiting, 'W' orphaned: head NULL with the tail elsewhere */
+static char txq_state(void)
+{
+    if (s_tx_cacheq.first) {
+        return 'Q';
+    }
+    return s_tx_cacheq.tail == (void **)&s_tx_cacheq.first ? 'E' : 'W';
+}
+#endif
+
+static bool peer_known(const swarm_member_t *m)
+{
+    return (((uint8_t)(s_heard_mask | s_acked_mask) >> (m->id & 7)) & 1u) != 0;
+}
+
+/* Bring the radio up on our channel with our peers and both callbacks. Boot
+ * and the re-init rung share it: what a healthy start does is exactly what a
+ * mute radio needs done again. Returns the first failure instead of aborting -
+ * the caller decides what a failed bring-up costs. Its esp_now_* calls run in
+ * swarm_start before the heartbeat task exists, or in that task itself: see
+ * ORDER under THE ROOT CAUSE. */
+static esp_err_t radio_up(void)
+{
+    const swarm_member_t *self = swarm_self();
+    esp_err_t e;
+#define RADIO_TRY(call) do { if ((e = (call)) != ESP_OK) { \
+        ESP_LOGE(TAG, "radio bring-up: %s failed: %s", #call, esp_err_to_name(e)); return e; } } while (0)
+    RADIO_TRY(esp_wifi_start());
+    RADIO_TRY(esp_wifi_set_channel(SWARM_CHANNEL, WIFI_SECOND_CHAN_NONE));
+    RADIO_TRY(esp_wifi_set_ps(WIFI_PS_NONE));   /* radio always listening - heartbeats must not nap */
+    RADIO_TRY(esp_now_init());
+    RADIO_TRY(esp_now_set_pmk(PMK));
+    for (size_t i = 0; i < swarm_fleet_size(); i++) {
+        const swarm_member_t *m = swarm_member(i);
+        if (m->id == self->id) {
+            continue;
+        }
+        esp_now_peer_info_t peer = { .channel = SWARM_CHANNEL, .ifidx = WIFI_IF_STA, .encrypt = true };
+        memcpy(peer.peer_addr, m->base_mac, 6);
+        memcpy(peer.lmk, LMK, 16);
+        RADIO_TRY(esp_now_add_peer(&peer));
+    }
+    RADIO_TRY(esp_now_register_recv_cb(swarm_recv_cb));
+    RADIO_TRY(esp_now_register_send_cb(swarm_send_cb));
+#undef RADIO_TRY
+    return ESP_OK;
+}
+
+/* THE RE-INIT RUNG. N1, 2026-11-05: every esp_now_send refused with
+ * ESP_ERR_ESPNOW_NO_MEM - the driver's TX buffer allocator (ic_ebuf_alloc via
+ * ieee80211_alloc_tx_buf) returned NULL - and esp_wifi_stop/start did not give
+ * the buffers back; the reboot did. esp_wifi_deinit frees what esp_wifi_init
+ * allocated and esp_wifi_init builds it anew: the reboot's effect on the driver
+ * without the reboot. Never while a WiFi netif exists (an observer's OTA window
+ * made one): deinit would orphan it and break the only update path a display
+ * has, so there the rung is stop/start and the reboot rung follows. */
+static void reinit_guard_cb(void *arg)
+{
+    (void)arg;
+    /* runs in the esp_timer task, not the one stuck in the driver */
+    s_radio_reboots++;
+    blackbox_event(BBX_RADIO, 0xDEAD, "re-init hung %ds - reboot", RADIO_REINIT_GUARD_MS / 1000);
+    esp_restart();
+}
+
+static esp_err_t radio_reinit(void)
+{
+    s_radio_reinits++;
+    if (s_radio_fault_test != 2) {
+        s_radio_fault_test = 0;                  /* faults 1, 3 and 4 are the kind a re-init must cure */
+    }
+    bool full = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") == NULL;
+    ESP_LOGE(TAG, "radio mute - %s the WiFi driver", full ? "re-initialising" : "restarting");
+    esp_now_deinit();
+    esp_wifi_stop();
+    if (full) {
+        esp_err_t e = esp_wifi_deinit();
+        if (e != ESP_OK) {
+            return e;
+        }
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        if ((e = esp_wifi_init(&cfg)) != ESP_OK ||
+            (e = esp_wifi_set_storage(WIFI_STORAGE_RAM)) != ESP_OK ||
+            (e = esp_wifi_set_mode(WIFI_MODE_STA)) != ESP_OK) {
+            return e;
+        }
+    }
+    return radio_up();
+}
+
+int swarm_radio_fault_test(uint8_t mode)
+{
+    if (mode <= 2) {
+        s_radio_fault_test = mode;
+        return 0;
+    }
+#ifdef RADIO_DRIVER_PEEK
+    SemaphoreHandle_t wl = (SemaphoreHandle_t)g_wifi_global_lock;
+    if (!wl || mode > 4) {
+        return -1;
+    }
+    int rc = 0;
+    xSemaphoreTakeRecursive(wl, portMAX_DELAY);   /* the consumer pops under this lock */
+    if (mode == 3) {
+        /* the orphaned queue, exactly as the race leaves it: head NULL, tail
+         * pointing at a word no consumer will ever read from */
+        if (txq_state() == 'E') {
+            s_drill_orphan = NULL;
+            s_tx_cacheq.tail = &s_drill_orphan;
+        } else {
+            rc = -2;                             /* frames waiting: try again in a moment */
+        }
+    } else {
+        /* the lost signal: ROM pp_post coalesces every later signal-5 post while
+         * this count is nonzero, so the TX consumer is never woken again */
+        if (pp_sig_cnt[5] == 0) {
+            pp_sig_cnt[5] = 1;
+        } else {
+            rc = -2;
+        }
+    }
+    xSemaphoreGiveRecursive(wl);
+    if (rc == 0) {
+        s_radio_fault_test = mode;
+    }
+    return rc;
+#else
+    return -1;                                    /* no driver introspection on this IDF release */
+#endif
+}
+
 static void swarm_hb_tx_task(void *arg)
 {
     const swarm_member_t *self = swarm_self();
     hb_frame_t frame = { .magic = {'A', 'C', 'L', 'D'}, .ver = 16, .node_id = self->id, .seq = 0 };
-    uint32_t s_tcpip_beat_seen = 0, s_tcpip_stall = 0;
+    uint32_t w_attempt = 0, w_ok = 0, w_rx = 0, w_err = 0;   /* the radio self-probe's window baselines */
+    int64_t w_start_us = esp_timer_get_time();
     frame.reset_reason = s_reset_reason;   /* fixed for this whole boot */
     frame.fw_ver = s_fw_ver;               /* likewise - the image cannot change under us */
     for (;;) {
@@ -509,7 +775,7 @@ static void swarm_hb_tx_task(void *arg)
         /* mask_has_ip(): a blade that has dropped the mask and not yet been
          * given a lease has no address, so nothing can reach it - advertising
          * serving=1 there puts an unreachable blade in the backend pool. */
-        frame.serving = (serve_is_ready() && serve_is_real() && mask_has_ip()) ? 1 : 0;
+        frame.serving = (serve_is_ready() && serve_is_real() && mask_has_ip() && !s_radio_mute) ? 1 : 0;
         memcpy(frame.err_kind, serve_err_counts(), sizeof(frame.err_kind));
         frame.free_heap = (uint32_t)esp_get_free_heap_size();
         frame.min_free_heap = (uint32_t)esp_get_minimum_free_heap_size();
@@ -538,6 +804,13 @@ static void swarm_hb_tx_task(void *arg)
                     abort();
                 }
             } else {
+                if (s_tcpip_stall >= TCPIP_STALL_RECORD_S) {
+                    /* below the abort line but long enough to time out a loopback probe:
+                     * this is the pause the stand-down records could never prove */
+                    blackbox_event(BBX_STALL, (uint16_t)s_tcpip_stall, "tcpip thread paused %lu s",
+                                   (unsigned long)s_tcpip_stall);
+                    ESP_LOGW(TAG, "tcpip thread paused %lu s and resumed", (unsigned long)s_tcpip_stall);
+                }
                 s_tcpip_stall = 0;
                 s_tcpip_beat_seen = s_tcpip_beat;
             }
@@ -567,7 +840,9 @@ static void swarm_hb_tx_task(void *arg)
             if (m->id == self->id) {
                 continue;
             }
-            esp_now_send(m->base_mac, (const uint8_t *)&frame, sizeof(frame));
+            if (bohun_unicast_due(peer_known(m), true, frame.uptime_s, frame.seq)) {
+                radio_send(m, &frame, sizeof(frame));
+            }
         }
         /* the time beacon: blades only (they have the wire and the NTP), every
          * tenth heartbeat, and only once this clock has actually been set */
@@ -578,10 +853,87 @@ static void swarm_hb_tx_task(void *arg)
                                     .unix_s = now_s, .uptime_s = frame.uptime_s };
                 for (size_t i = 0; i < swarm_fleet_size(); i++) {
                     const swarm_member_t *m = swarm_member(i);
-                    if (m->id != self->id) {
-                        esp_now_send(m->base_mac, (const uint8_t *)&tf, sizeof(tf));
+                    if (m->id != self->id && bohun_unicast_due(peer_known(m), false, frame.uptime_s, frame.seq)) {
+                        radio_send(m, &tf, sizeof(tf));
                     }
                 }
+            }
+        }
+        /* THE RADIO SELF-PROBE, verdict side, once per window: every unicast
+         * above was delivered or not, and the receive callback kept its own
+         * count (bohun_radio_mute). Mute: step out of the election - the mask
+         * goes with it - record what the driver did with our frames (refused
+         * vs accepted and never completed), then climb the ladder
+         * (bohun_radio_ladder): re-initialise the driver, then a clean reboot
+         * within the per-power-cycle budget, then periodic re-init retries. */
+        int64_t w_now_us = esp_timer_get_time();
+        if (w_now_us - w_start_us >= (int64_t)RADIO_WINDOW_MS * 1000) {
+            w_start_us = w_now_us;
+            uint32_t sent    = s_tx_attempt - w_attempt;
+            uint32_t acked   = s_tx_ok - w_ok;
+            uint32_t heard   = s_rx_frames - w_rx;
+            uint32_t refused = s_tx_err - w_err;
+            uint32_t outstanding = s_tx_accepted - (s_tx_ok + s_tx_fail);   /* accepted, not yet completed */
+            w_attempt = s_tx_attempt;
+            w_ok = s_tx_ok;
+            w_rx = s_rx_frames;
+            w_err = s_tx_err;
+            bool mute = bohun_radio_mute(sent, acked, heard);
+            bohun_radio_step_t st = bohun_radio_ladder(mute, s_radio_mute_streak, s_radio_reboots, RADIO_REBOOT_CAP);
+            s_radio_mute_streak = st.streak;
+            if (mute) {
+                s_radio_mute = true;
+                if (st.streak <= 2 || st.action != BOHUN_RADIO_NONE) {
+                    blackbox_event(BBX_RADIO, (uint16_t)st.streak, "mute s%lu r%lu o%lu rx%lu e%d",
+                                   (unsigned long)sent, (unsigned long)refused, (unsigned long)outstanding,
+                                   (unsigned long)heard, s_tx_last_err);
+#ifdef RADIO_DRIVER_PEEK
+                    /* which of the driver's wedge states this is, before any recovery
+                     * touches it: W = orphaned queue, s5>0 with the WiFi task idle =
+                     * lost signal 5, use at the limit = the pool the refusals came from */
+                    SemaphoreHandle_t wl = (SemaphoreHandle_t)g_wifi_global_lock;
+                    char q = '?';
+                    unsigned s5 = 0, use = 0, lim = 0;
+                    if (wl) {
+                        xSemaphoreTakeRecursive(wl, portMAX_DELAY);
+                        q = txq_state();
+                        s5 = pp_sig_cnt[5];
+                        use = TX_POOL_IN_USE();
+                        lim = TX_POOL_LIMIT();
+                        xSemaphoreGiveRecursive(wl);
+                    }
+                    blackbox_event(BBX_RADIO, (uint16_t)st.streak, "drv q%c s5=%u use%u/%u", q, s5, use, lim);
+#endif
+                }
+                ESP_LOGE(TAG, "RADIO MUTE (%lu): %lu sent, %lu refused, %lu outstanding, none acknowledged, "
+                              "%lu heard, last refusal %d", (unsigned long)st.streak, (unsigned long)sent,
+                         (unsigned long)refused, (unsigned long)outstanding, (unsigned long)heard, s_tx_last_err);
+                esp_err_t re = ESP_OK;
+                if (st.action == BOHUN_RADIO_REINIT) {
+                    esp_timer_start_once(s_reinit_guard, (uint64_t)RADIO_REINIT_GUARD_MS * 1000);
+                    re = radio_reinit();
+                    esp_timer_stop(s_reinit_guard);
+                    blackbox_event(BBX_RADIO, (uint16_t)re, "re-init #%lu: %s", (unsigned long)s_radio_reinits,
+                                   re == ESP_OK ? "ok" : esp_err_to_name(re));
+                }
+                if (st.action == BOHUN_RADIO_REBOOT || re != ESP_OK) {
+                    /* a clean reboot, not abort(): the core partition is too small to
+                     * hold the driver state that matters, and a crash label for a
+                     * deliberate act misleads whoever reads the roster */
+                    s_radio_reboots++;
+                    blackbox_event(BBX_RADIO, (uint16_t)s_radio_reboots, "mute after re-init - reboot %lu/%d",
+                                   (unsigned long)s_radio_reboots, RADIO_REBOOT_CAP);
+                    ESP_LOGE(TAG, "radio still mute after a driver re-init - rebooting");
+                    vTaskDelay(pdMS_TO_TICKS(200));   /* let the record reach flash */
+                    esp_restart();
+                }
+            } else if (s_radio_mute) {
+                s_radio_mute = false;
+                blackbox_event(BBX_RADIO, 0, "radio back: %lu acked of %lu",
+                               (unsigned long)acked, (unsigned long)sent);
+                ESP_LOGW(TAG, "radio back: %lu of %lu unicasts acknowledged", (unsigned long)acked, (unsigned long)sent);
+            } else if (frame.uptime_s > RADIO_HEAL_S) {
+                s_radio_reboots = 0;                 /* healthy this long: the budget is forgiven */
             }
         }
         vTaskDelay(pdMS_TO_TICKS(HB_PERIOD_MS));
@@ -625,7 +977,8 @@ static uint8_t compute_leader(int64_t now)
      * loss (its link was never up), self-nominates, and takes a mask it cannot
      * honour. */
     bool self_ok = self->eligible && serve_is_real()
-                   && !mask_link_lost() && serve_is_ready();
+                   && !mask_link_lost() && serve_is_ready()
+                   && !s_radio_mute;   /* a mute node cannot be heard claiming - it must not */
     bohun_cand_t cand[sizeof(s_roster) / sizeof(s_roster[0])];
     size_t n = 0;
     for (size_t i = 0; i < s_roster_n; i++) {
@@ -1012,11 +1365,18 @@ int swarm_roster_json_ex(char *buf, size_t len, bool with_ip)
          * would roll it back. deploy.sh polls this instead of sleeping blind. */
         RAPP(",\"ip\":\"" IPSTR "\",\"boot\":\"%s\",\"on_trial\":%s,"
              "\"free_heap\":%" PRIu32 ",\"min_free_heap\":%" PRIu32 ","
-             "\"pcb_active\":%u,\"pcb_tw\":%u,\"pcb_bound\":%u,\"pcb_listen\":%u}",
+             "\"pcb_active\":%u,\"pcb_tw\":%u,\"pcb_bound\":%u,\"pcb_listen\":%u,"
+             "\"tx_ok\":%" PRIu32 ",\"tx_fail\":%" PRIu32 ",\"tx_err\":%" PRIu32 ","
+             "\"tx_outstanding\":%" PRIu32 ",\"radio_reinits\":%" PRIu32 ","
+             "\"radio_reboots\":%" PRIu32 ",\"known\":%u,"
+             "\"rx_frames\":%" PRIu32 ",\"radio\":\"%s\"}",
              IP2STR(&me), swarm_reset_reason_str(s_reset_reason),
              selftest_on_trial() ? "true" : "false",
              (uint32_t)esp_get_free_heap_size(), (uint32_t)esp_get_minimum_free_heap_size(),
-             s_pcb_active, s_pcb_tw, s_pcb_bound, s_pcb_listen);
+             s_pcb_active, s_pcb_tw, s_pcb_bound, s_pcb_listen,
+             s_tx_ok, s_tx_fail, s_tx_err, s_tx_accepted - (s_tx_ok + s_tx_fail), s_radio_reinits,
+             s_radio_reboots, (unsigned)(s_heard_mask | s_acked_mask),
+             s_rx_frames, s_radio_mute ? "mute" : "ok");
         /* if this node splices, its ledger is admin-visible too - the
          * headless N4 testbed's only window once it leaves the USB bench */
         splice_stats_t sp;
@@ -1145,6 +1505,12 @@ int swarm_snapshot(swarm_snap_entry_t *e, int max, uint8_t *leader_out)
     return n;
 }
 
+uint32_t swarm_tcpip_stall_s(void) { return s_tcpip_stall; }
+void swarm_pcb_census(uint16_t *active, uint16_t *tw, uint16_t *listen)
+{
+    *active = s_pcb_active; *tw = s_pcb_tw; *listen = s_pcb_listen;
+}
+
 uint8_t swarm_clock_source(void)
 {
     return s_clock_source;
@@ -1156,6 +1522,14 @@ void swarm_start(void)
      * The value is valid for this boot only, so it has to be latched now. */
     s_reset_reason = (uint8_t)esp_reset_reason();
     s_fw_ver = (uint16_t)atoi(esp_app_get_description()->version);
+    /* the radio reboot budget lives in RTC memory: it survives our own
+     * esp_restart() and abort() but is noise after a power-on, and a new image
+     * may place it elsewhere - only our own reboots under the magic inherit it */
+    if ((s_reset_reason != ESP_RST_PANIC && s_reset_reason != ESP_RST_SW) ||
+        s_radio_reboots_magic != RADIO_RTC_MAGIC || s_radio_reboots > RADIO_REBOOT_CAP) {
+        s_radio_reboots = 0;
+        s_radio_reboots_magic = RADIO_RTC_MAGIC;
+    }
     ESP_LOGW(TAG, "boot cause: %s (esp_reset_reason %u), free heap %u B",
              swarm_reset_reason_str(s_reset_reason), (unsigned)s_reset_reason,
              (unsigned)esp_get_free_heap_size());
@@ -1175,30 +1549,18 @@ void swarm_start(void)
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_channel(SWARM_CHANNEL, WIFI_SECOND_CHAN_NONE));
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));   /* radio always listening - heartbeats must not nap */
-
-    ESP_ERROR_CHECK(esp_now_init());
-    ESP_ERROR_CHECK(esp_now_set_pmk(PMK));
-    for (size_t i = 0; i < swarm_fleet_size(); i++) {
-        const swarm_member_t *m = swarm_member(i);
-        if (m->id == self->id) {
-            continue;
-        }
-        esp_now_peer_info_t peer = { .channel = SWARM_CHANNEL, .ifidx = WIFI_IF_STA, .encrypt = true };
-        memcpy(peer.peer_addr, m->base_mac, 6);
-        memcpy(peer.lmk, LMK, 16);
-        ESP_ERROR_CHECK(esp_now_add_peer(&peer));
-    }
-
-
     /* queue BEFORE the callback: a peer frame arriving in between would have hit
      * xQueueSend on a NULL handle and panicked a blade rebooting into a live fleet */
     s_rx_queue = xQueueCreate(16, sizeof(hb_event_t));
-    ESP_ERROR_CHECK(esp_now_register_recv_cb(swarm_recv_cb));
+    const esp_timer_create_args_t guard = { .callback = reinit_guard_cb, .name = "radio_guard" };
+    ESP_ERROR_CHECK(esp_timer_create(&guard, &s_reinit_guard));
+    ESP_ERROR_CHECK(radio_up());
     xTaskCreate(swarm_monitor_task, "swarm_monitor", 4096, NULL, 5, NULL);
-    xTaskCreate(swarm_hb_tx_task, "swarm_hb_tx", 3072, NULL, 6, NULL);
+    /* 6 KB: the radio re-init rung runs esp_wifi_init on THIS stack, a call that
+     * otherwise only ever runs on the 3.5 KB main task; 3 KB peaked at 1.5 KB used
+     * before it, and the canary would turn an overflow into exactly the panic the
+     * rung exists to avoid */
+    xTaskCreate(swarm_hb_tx_task, "swarm_hb_tx", 6144, NULL, 6, NULL);
     ESP_LOGI(TAG, "control plane up: ch %d, %u peers, encrypted, hb %d ms",
              SWARM_CHANNEL, (unsigned)(swarm_fleet_size() - 1), HB_PERIOD_MS);
 }

@@ -205,7 +205,8 @@ Every member keeps two forensic partitions, so no reboot goes unexplained:
   free, which is why both numbers are recorded). Recorded events: boot with
   reset cause, every 5xx with its URI, malloc-guard OOMs, heap crossing the
   amber line (edge-triggered), mask claimed/lost, OTA in/ok, trial verdicts,
-  refused variants, chronicle lines, die-temperature crossings.
+  refused variants, chronicle lines, die-temperature crossings, radio mute
+  and recovery, tcpip-thread pauses of 3 s or more.
 - **The coredump partition**: full panic post-mortems.
 - **The refusal sampler** (RAM, `GET :8443/refusals`): the last 32 refused
   requests with peer, listener, status, request line and Host - a count of

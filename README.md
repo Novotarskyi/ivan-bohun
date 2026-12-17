@@ -110,7 +110,7 @@ The rules the fleet lives by - who leads, what availability means, when
 the balancer benches a blade - are pure functions in one header,
 [`logic.h`](firmware/eth/main/logic.h), proven on the host by
 [`tools/run_tests.sh`](tools/run_tests.sh) with ESP-IDF's own Unity
-(69 tests, ASan/UBSan). The serving path proves itself on the machine
+(77 tests, ASan/UBSan). The serving path proves itself on the machine
 instead: a fresh image must survive a 60-second public serving trial or
 the bootloader rolls it back. Module-by-module detail:
 [`docs/2_firmware/`](docs/2_firmware/).

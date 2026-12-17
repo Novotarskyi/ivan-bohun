@@ -65,6 +65,8 @@ picked, so it cannot identify a blade.
 | 8443 | `POST /ota` | key-gated, fail-closed variant guard, trial on the far side ([`26_ota_deployments.md`](26_ota_deployments.md)) |
 | | `GET /roster` | the public view **plus** each node's address, boot cause, heap floors, die temperature, `on_trial` |
 | | `POST /reset` | key-gated: zeroes every counter, including the NVS-persisted election tally |
+| | `GET /probe` | the self-probe's streak, the count of double closes averted and of half-open handshakes reaped, who holds the TCP pool right now (control blocks by listener: `:443` door, `:8080` TLS, `:80` redirect, `:8443` admin, outbound; how many of them lwIP will not evict; how many are half-open handshakes; then every inbound block with its state, peer and seconds of silence), the splicer's pair table as it is now (pulse age, failed selects, dead-fd pairs, failed accepts, idle trims, every pair with its client, its age and whether it is at rest), and the snapshots of the last two probe failures |
+| | `POST /radiotest?mode=N` | key-gated radio drill: 1 every send refused as N1's were on 2026-11-05 (cured by the driver re-init rung), 2 the same surviving the re-init (the reboot rung acts), 3 the driver's TX queue orphaned, 4 the driver's signal 5 lost; 0 clears 1 and 2 |
 | | `POST /standby?s=NN` | key-gated failover drill: report not-ready for NN seconds (capped at 300), which moves the mask if this blade holds it |
 | | `GET /blackbox` | the flight recorder, newest first |
 | | `GET /coredump` | raw panic core, for `espcoredump.py` |
@@ -116,6 +118,40 @@ picked, so it cannot identify a blade.
   while everything else looks healthy. The redirect server is capped at 2
   sockets because a redirect is one-shot, and a bigger cap just drains the
   shared lwIP socket pool under scanner traffic.
+- **Port 80 must not queue.** `esp_http_server` has no idle timer, and
+  without LRU purge it stops watching its listener once every session is
+  taken. Two clients that connect to `:80` and say nothing then hold both
+  sessions for as long as they like, five more connections sit established in
+  the accept queue, and all seven are control blocks lwIP will not evict for
+  a newcomer (it gives up TIME_WAIT, LAST_ACK, CLOSING and both FIN_WAITs,
+  nothing else). Seven of the pool's 16 gone, on the one port the whole
+  internet scans. Measured on a follower: 7 silent connections held 7 blocks
+  for all of the 86 s they stayed. The redirect server now runs with LRU
+  purge, so its listener is always watched and a newcomer evicts the oldest
+  session, and the 301 hangs up after itself (`Connection: close`). The same
+  nine connections on the fixed image: all nine taken at once, seven hung up
+  on by the server, two blocks held.
+- **Half-open handshakes are the other holder, and no server can evict
+  them.** A SYN that is never followed by its ACK keeps a block in SYN_RCVD
+  and a place in its listener's backlog for 20 s (`TCP_SYN_RCVD_TIMEOUT`, a
+  bare define inside lwIP that no option reaches), and the server above
+  never sees it. A full backlog drops the next SYN, so real clients connect
+  only on a retry, 1 to 6 s late. Read off the leader on 2026-11-10: 17 of
+  them on port 80 in 51 s, from 16 addresses of a single /24 that never
+  answered, holding 3 to 5 of the pool's 16 blocks around the clock - the
+  shape of a spoofed-source SYN stream that uses the blade as a reflector.
+  **The half-open reaper** sweeps four times a second on lwIP's own thread
+  and judges the oldest half-open of each listener. It is abandoned once it
+  has waited 5 s, by which time its SYN-ACK has gone out three times: no
+  reset sent, backlog place returned, exactly what lwIP does itself at 20 s.
+  That alone was outrun on 2026-11-18, when about 3 SYNs a second per port
+  kept both backlogs full with every half-open reaped at 5 s. So there is a
+  second rule, for pressure: while half-opens hold more than half of a
+  listener's backlog, the oldest goes as soon as it is 1 s old, and the
+  stream evicts itself. Never inside the first second, because a real
+  handshake completes in one round trip and a burst of real visitors must
+  not cost one of them its place. `GET :8443/probe` counts the reaped and
+  lists every inbound block with its state and peer.
 
 ## Self-probe
 
@@ -134,8 +170,13 @@ what it did, 21 times over 16 days, until this rule went in.
 - **Two consecutive dead probes**: the blade reports itself not-serving, leaves
   the election, and every splicer benches it within about 2 s. The flight
   recorder names the path, not just the verdict: both errnos, the relay pairs
-  busy and the visitors admitted in the window (`probe dead e=116/116 busy=3
-  acc+0`).
+  busy, the visitors admitted in the window and the seconds the tcpip thread
+  has gone without a beat (`probe dead e=116/116 b=5 a+0 st=0`). Each failure
+  also snapshots the PCB census, the pool's holders by listener, and the
+  splicer's whole pair table, served by `GET :8443/probe`, because three
+  stand-downs read "five pairs busy, nothing admitted" and never said what
+  the five were, and the next two said "pool full" without saying whose the
+  other blocks were.
 - **Busy probes are not failures**: the streak stands still while the pool is
   full, so load can never masquerade as death.
 - **A failure while visitors are being admitted is busy, not dead**: the probe
@@ -149,6 +190,12 @@ what it did, 21 times over 16 days, until this rule went in.
   in flight the probe is skipped outright, because a connect would take the
   last control block and the listener's silent SYN drop would read as a
   timeout - death by another name.
+- **The splicer's pulse joins the verdict** (`bohun_probe_pulse`). The connect
+  tests this blade's own TLS port, but the public door belongs to the
+  splicer. Its relay loop stamps a pulse at the end of every turn, 10 ms
+  apart when healthy; a pulse older than 5 s is a dead verdict whatever the
+  connect said, and nothing softens it. On 2026-11-09 the leader's splicer
+  accepted nobody for two hours behind a probe that kept passing.
 - **Six dead probes** (about 42 s of a dead server): a deliberate `abort()`, so
   the coredump names the task the server was stuck in, then reboot.
 - Any success clears the count.
@@ -157,6 +204,32 @@ what it did, 21 times over 16 days, until this rule went in.
   lowest-id-wins with no stickiness, so without the hold a leader whose pool
   merely drained would reclaim the mask seconds later - two handovers for one
   hiccup.
+
+### The double close
+
+IDF v6.0.2's `esp_http_server` closes a socket twice when a session fails to
+open: `httpd_sess_new()` closes it through `httpd_sess_delete()`, returns the
+error, and `httpd_accept_conn()` closes the same number again on its way out,
+with an error log line between the two. lwIP hands a closed number to the next
+`socket()` or `accept()` in any task, so whoever opens a socket inside that
+window has it killed by the second close. The self-probe opened such a window
+every 7 s on every blade - a connect that hangs up before its TLS hello is a
+session that fails to open - and so does every scanner.
+
+Measured on a follower: 0 of 1,078 plain requests to the `:80` server failed
+in control, 25 of 948 were killed while failed opens were triggered on
+`:8080`. On 2026-11-09 the leader's splicer took a number inside a window; the
+second close killed it, `select()` failed on the dead number on every turn
+after, and the site was dark for two hours behind a roster that read healthy.
+Occupying the dead number with a held connection woke the splicer at once.
+
+Both TLS servers now set a `close_fn` (`sess_close_once`), which
+`httpd_sess_delete()` calls instead of `close()`: a session with no transport
+context is one whose open failed, and its socket is left to the single close
+in `httpd_accept_conn()`; a session with one is a live session ending, closed
+here. One close on every path. The hook is pinned to IDF v6.0.2 with a build
+error on any other release, because it must go when upstream removes either
+close. `GET :8443/probe` counts the double closes averted.
 
 `POST /standby` drives the same not-ready path on demand - the standard way
 to rehearse a failover without pulling a plug. The probe is one half of the

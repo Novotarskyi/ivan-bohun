@@ -144,9 +144,19 @@ Two independent mechanisms, one per side of the relay:
   loopback every 7 s. Two consecutive failures with no visitor admitted in
   between: the blade reports itself not-serving, leaves the election, and
   every splicer benches it within ~2 s. A failure while the splicer is
-  admitting visitors is load, not death, and does not count.
+  admitting visitors is load, not death, and does not count. A relay loop
+  on the splicer that has not turned for 5 s is a failure whatever the
+  connect said.
   Six failures (~42 s of a dead server): a deliberate `abort()`, so the
   coredump names the task the server was stuck in, then reboot.
+- **Radio self-probe (every member)**: every heartbeat is a unicast the
+  driver acknowledges or not, sent under the WiFi driver's own global lock
+  (closing a TX-queue race in IDF v6.0.2's closed libraries), and never every
+  second to a peer that has never answered. A 10 s window with sends
+  attempted, none acknowledged and frames still arriving means the
+  transmitter alone is dead: the node records the driver's state, leaves the
+  election, releases the mask, re-initialises the WiFi driver, and reboots
+  cleanly if a second window is still mute (capped per power cycle).
 - **Circuit breaker (the load balancer)**: judges backends by the bytes that
   actually come back, independently of the health each backend reports about
   itself.
