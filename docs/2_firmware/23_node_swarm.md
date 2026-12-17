@@ -41,6 +41,79 @@ ESP-NOW RX callback only enqueues frames; `swarm_monitor` consumes the queue,
 keeps the roster, and runs the election and the mask tick every 200 ms.
 `swarm_hb_tx` sends the heartbeat once per second.
 
+The heartbeat is unicast to each peer, and since v26 the driver's verdict on
+every delivery is counted: acknowledged, failed, refused by `esp_now_send`
+itself, or accepted and never completed. Once per 10 s of wall time the
+sender judges itself (`bohun_radio_mute`): sends attempted, none
+acknowledged, yet frames still arriving means the receiver, the channel and
+the peers are fine and the transmitter is not. On 2026-11-03 N2 went mute
+this way for twelve hours: it heard everyone, everyone marked it lost, and
+nothing on it could tell, because send results were never read.
+
+What mute means inside the driver is known since 2026-11-05, when N1 went
+mute and recorded why: every `esp_now_send` returned
+`ESP_ERR_ESPNOW_NO_MEM`. Disassembly of the closed driver places that code
+exactly: `mt_send` returns it when `ieee80211_send_action_vendor_spec`
+returns `ESP_ERR_NO_MEM`, which its frame constructor does when
+`ieee80211_alloc_tx_buf` (through `ic_ebuf_alloc`) has no TX buffer to give.
+`esp_wifi_stop/start` did not give the buffers back; a reboot did. The
+reason is a missing lock in that IDF release: after the constructor releases
+`g_wifi_global_lock`, `ieee80211_post_hmac_tx` appends the frame to the TX
+cache queue with no lock, in the sending task, while the WiFi task pops the
+same queue under the lock. When the pop of the last frame lands between the
+append's two writes, the queue's head stays NULL while its tail points into
+a lost frame; every later frame is appended to nothing and its buffer never
+returns, until all 32 are gone. `esp_wifi_stop` cannot repair that (it resets
+the tail only while frames remain); `esp_wifi_init` can. Espressif fixed it
+upstream ("add wifi global lock when posting espnow action frames to hmac"),
+not yet for v6.0. Since v33 the radio is built around these facts:
+
+- **The lock.** Every `esp_now_send` runs under `g_wifi_global_lock`, so
+  the append and the pop exclude each other - the upstream fix, applied from
+  the application. It cannot deadlock: the driver takes the lock
+  recursively, `esp_now_send` runs in the caller's task, every `esp_now_*`
+  call stays in the heartbeat task (our order is global lock before the
+  ESP-NOW lock, the reverse of the stock API's), and the one wait under the
+  lock whose releaser could want it - the driver posting signal 5 to its own
+  task - is bounded at one tick.
+- **Fire and forget, attributed.** Sends do not wait for completions; each
+  completion is attributed by its own destination address, and the
+  outstanding count (accepted minus completed) shows a stall at a glance.
+  v29-v32 waited for every completion, which let each heard-then-dead peer
+  stretch the heartbeat round by its retry series (185-440 ms): two to four
+  members off for maintenance could have pushed live peers past the 3 s
+  loss line.
+- **No unicasts into silence.** A peer never heard and never acknowledging
+  since our boot gets one discovery frame per 10 heartbeats instead of every
+  heartbeat (`bohun_unicast_due`); known peers get every heartbeat for the
+  whole boot, and during a member's first 30 s everyone gets everything. The
+  ledger's WS, a member with no board behind it, had been sent 95,000
+  unanswerable unicasts a day by every member, each holding a TX buffer
+  through a 200-440 ms retry series.
+- **A ladder, not an abort** (`bohun_radio_ladder`). The first mute window
+  re-initialises the WiFi driver (`esp_wifi_deinit` + `esp_wifi_init`, which
+  resets the TX queue, the buffer counts and the driver task's signal
+  counts), never while a WiFi netif exists, since an observer's OTA window
+  created one; a 15 s guard timer reboots the node if that re-init itself
+  hangs. The second consecutive mute window reboots cleanly with
+  `esp_restart()`, at most twice per power cycle; past that budget the node
+  stays out of the election and retries the re-init every minute. A healthy
+  window ends the episode.
+- **The record names the driver's state.** Before any recovery the verdict
+  writes what the driver did with our frames and what state it is in:
+  `mute s56 r56 o32 rx52 e12391` (sent, refused, outstanding, heard, last
+  refusal) and `drv qW s5=0 use32/32` (TX queue empty `E`, waiting `Q` or
+  orphaned `W`; the signal-5 count; the TX pool in use against its limit).
+  These reads use layouts private to IDF v6.0.2 and compile out on any other
+  release.
+- **Live drills.** `POST :8443/radiotest?mode=N` (key-gated): 1 makes every
+  send fail as N1's did until the re-init, 2 survives the re-init so the
+  reboot rung must act, 3 orphans the driver's own TX queue exactly as the
+  race leaves it, 4 kills the driver's signal 5. Modes 3 and 4 reproduce
+  N1's signature in the real driver - accepted without completion until the
+  32 buffers are spent, then NO_MEM, receive untouched - and the re-init
+  cured both on N4 at release, without a reboot.
+
 ## Heartbeat
 
 ![The heartbeat frame](diagrams/heartbeat-frame.svg)
@@ -187,6 +260,20 @@ Its rules:
   ClientHello follows its SYN within a round trip - anything slower is a
   scanner hoarding a slot and two control blocks, which is what filled the
   leader's pool and tripped its self-probe.
+- **A resting connection gives way when the pool is tight.** A keep-alive
+  pair whose backend had the last word holds two control blocks for the
+  whole 30 s idle window, out of a pool of 16. On 2026-11-25 one client's
+  five resting pairs held ten, a SYN stream on port 80 held five, the
+  self-probe took the last, and the leader stood down behind a pool that was
+  serving nobody. While fewer than four blocks are free - room for the probe
+  and for one visitor - the pair at rest longest is closed once it has
+  rested 5 s. That is longer than the page's own 3 s poll, so the connection
+  a watching visitor is using never qualifies. A pair whose client is
+  waiting for an answer is never trimmed, and with the reserve intact
+  nothing is: a resting connection saves its visitor a handshake. Measured
+  on a follower: of seven resting pairs exactly one was closed, at 5 s; five
+  resting pairs were all left alone; four newcomers arriving past seven
+  resting pairs all got in without a SYN retry.
 - **The backend table is rebuilt every second** from the gossip roster -
   alive, serving, holding an address. No configuration file names a backend.
 - **The circuit breaker judges by measured outcomes only.** The heartbeat's
@@ -200,6 +287,14 @@ Its rules:
 - **Bench state is keyed by node id**, never by table slot - the table is
   rebuilt every second in unstable order, and per-slot state would evaporate
   or be inherited by the wrong blade.
+- **A failed `select()` is not transient.** One dead socket number in the sets
+  fails it for every pair on every turn. The loop finds the pairs holding a
+  dead number and drops them, forgetting the number without closing it - by
+  then it may be another task's socket - and records the event. A bare retry
+  here is what left the leader accepting nobody for two hours on 2026-11-09.
+- **The loop keeps a pulse**, stamped at the end of every turn, and the
+  self-probe reads its age: a relay loop that stops turning costs the blade
+  the mask within two probes and gets a coredump at six.
 - **Solo is the last rung.** With no other backend alive, the otaman splices
   to its own server over loopback. The degradation ladder is N backends,
   then fewer, then one, then solo.

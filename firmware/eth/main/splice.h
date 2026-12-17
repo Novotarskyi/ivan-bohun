@@ -36,6 +36,7 @@ typedef struct {
      * the page labels it as one. An L4 splicer cannot see request boundaries. */
     uint32_t p50_total_ms;
     uint32_t p95_total_ms;
+    uint32_t stall_ms;       /* ms since the relay loop last finished a turn - the splicer's pulse */
 } splice_stats_t;
 
 void splice_start(void);
@@ -58,3 +59,6 @@ void splice_drain(const char *why);
  * swarm.c carries a weak stub so observer builds keep linking - the same
  * idiom as vitals/serve. */
 bool splice_stats_get(splice_stats_t *out);
+/* the live pair table as text (counters, backends, every pair with its client, state and ages) -
+ * the self-probe snapshots it on each failure; GET :8443/probe reads the snapshots */
+size_t splice_dump(char *out, size_t cap);

@@ -74,6 +74,8 @@ static const char *kind_name(uint8_t k)
     case BBX_VARIANT:  return "VARIANT";
     case BBX_TEMPHI:   return "TEMPHI";
     case BBX_SPLICE:   return "SPLICE";
+    case BBX_RADIO:    return "RADIO";
+    case BBX_STALL:    return "STALL";
     default:           return "?";
     }
 }

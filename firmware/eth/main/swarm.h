@@ -26,6 +26,14 @@ uint8_t swarm_own_update_pct(void);
 int     swarm_peers_heard(void);               /* peers currently alive on the radio */
 void    swarm_repin_channel(void);             /* restore the pinned ESP-NOW channel */
 uint8_t swarm_clock_source(void);             /* who last set this clock by time beacon (eth v20); 0 = nobody yet */
+/* the tcpip-thread watchdog's view: seconds since its last beat (0 = running), and the
+ * last PCB census it delivered - the self-probe records both when it fails */
+uint32_t swarm_tcpip_stall_s(void);
+/* fault injection for the radio self-probe (admin-only): 0 off, 1 every send refused
+ * until the driver re-init, 2 refused until a reboot, 3 the driver's TX queue orphaned,
+ * 4 the driver's ppTask signal 5 lost. Returns 0 armed, -1 unsupported, -2 busy (retry). */
+int swarm_radio_fault_test(uint8_t mode);
+void swarm_pcb_census(uint16_t *active, uint16_t *tw, uint16_t *listen);
 
 /* the mask's fixed identity, for the display to show */
 /* ONE definition of the mask, in both shapes callers need. mask.c held the

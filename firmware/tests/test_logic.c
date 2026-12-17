@@ -389,6 +389,180 @@ static void test_probe_judge_admission_is_proof_of_life(void)
     TEST_ASSERT_EQUAL(BOHUN_PROBE_BUSY, bohun_probe_judge(BOHUN_PROBE_BUSY, 0));
 }
 
+static void test_half_open_reap_stale_always_pressure_only_past_the_first_second(void)
+{
+    /* no pressure: only age reaps (backlog 8, the splicer's door) */
+    TEST_ASSERT_FALSE(bohun_half_open_reap(0, 1, 8));
+    TEST_ASSERT_FALSE(bohun_half_open_reap(9, 4, 8));     /* 4.5 s, exactly half the backlog: not pressure */
+    TEST_ASSERT_TRUE(bohun_half_open_reap(10, 1, 8));     /* 5 s: stale, whatever the load */
+    TEST_ASSERT_TRUE(bohun_half_open_reap(40, 0, 8));
+    /* pressure: more than half the backlog half-open */
+    TEST_ASSERT_TRUE(bohun_half_open_reap(2, 5, 8));      /* 1 s old and the door is filling */
+    TEST_ASSERT_TRUE(bohun_half_open_reap(2, 8, 8));
+    TEST_ASSERT_TRUE(bohun_half_open_reap(2, 3, 5));      /* port 80's backlog of 5 */
+    TEST_ASSERT_FALSE(bohun_half_open_reap(2, 2, 5));
+    /* the first second is sacred: a full backlog of fresh handshakes is a
+     * burst of real visitors until proven otherwise */
+    for (uint16_t n = 0; n <= 16; n++) {
+        TEST_ASSERT_FALSE(bohun_half_open_reap(0, n, 8));
+        TEST_ASSERT_FALSE(bohun_half_open_reap(1, n, 8));
+    }
+    /* a backlog of 1: one half-open is already more than half */
+    TEST_ASSERT_TRUE(bohun_half_open_reap(2, 1, 1));
+    TEST_ASSERT_FALSE(bohun_half_open_reap(1, 1, 1));
+    /* drain model: reaping the oldest one at a time under pressure stops at
+     * half the backlog, never below, for every backlog the fleet uses */
+    static const uint16_t backlogs[] = { 1, 5, 8 };
+    for (size_t b = 0; b < sizeof(backlogs) / sizeof(backlogs[0]); b++) {
+        uint16_t n = backlogs[b];
+        while (bohun_half_open_reap(BOHUN_HALF_OPEN_FLOOR_TICKS, n, backlogs[b])) n--;
+        TEST_ASSERT_EQUAL_UINT16(backlogs[b] / 2, n);
+    }
+}
+
+static void test_pair_trim_only_a_rested_pair_and_only_when_the_pool_is_tight(void)
+{
+    /* 2026-11-25: five resting pairs (10) + five half-opens on port 80 = 15
+     * of 16, the pairs idle 26 s, and the probe could not get in */
+    TEST_ASSERT_TRUE(bohun_pair_trim(true, 26000, 5000, 15, 16));
+    /* no pressure, no trim: one browser's six pairs hold twelve and the
+     * reserve of four is intact, however long they rest */
+    TEST_ASSERT_FALSE(bohun_pair_trim(true, 29999, 5000, 12, 16));
+    TEST_ASSERT_FALSE(bohun_pair_trim(true, 29999, 5000, 0, 16));
+    TEST_ASSERT_TRUE(bohun_pair_trim(true, 29999, 5000, 13, 16));   /* one block into the reserve */
+    /* a pair owed an answer is never trimmed, whatever the pool and the wait */
+    for (uint16_t held = 0; held <= 16; held++) {
+        TEST_ASSERT_FALSE(bohun_pair_trim(false, 29999, 5000, held, 16));
+    }
+    /* nor one that has not had its rest: the page polls every 3 s */
+    TEST_ASSERT_FALSE(bohun_pair_trim(true, 3000, 5000, 16, 16));
+    TEST_ASSERT_FALSE(bohun_pair_trim(true, 4999, 5000, 16, 16));
+    TEST_ASSERT_TRUE(bohun_pair_trim(true, 5000, 5000, 16, 16));
+    /* drain model: each trim returns two blocks, and trimming stops as soon
+     * as the reserve is back - from every level a pool of 16 can reach */
+    for (uint16_t start = 0; start <= 16; start++) {
+        uint16_t held = start;
+        while (bohun_pair_trim(true, 5000, 5000, held, 16)) held = (uint16_t)(held - 2);
+        TEST_ASSERT_TRUE(held + BOHUN_POOL_RESERVE <= 16);
+        if (start + BOHUN_POOL_RESERVE <= 16) {
+            TEST_ASSERT_EQUAL_UINT16(start, held);                  /* untouched below the line */
+        } else {
+            TEST_ASSERT_TRUE(held + 2 + BOHUN_POOL_RESERVE > 16);   /* not one pair more than needed */
+        }
+    }
+}
+
+static void test_probe_pulse_a_stalled_splicer_is_dead_whatever_the_connect_says(void)
+{
+    TEST_ASSERT_EQUAL(BOHUN_PROBE_OK, bohun_probe_pulse(BOHUN_PROBE_OK, 30, 5000));
+    TEST_ASSERT_EQUAL(BOHUN_PROBE_OK, bohun_probe_pulse(BOHUN_PROBE_OK, 5000, 5000));       /* at the limit: alive */
+    TEST_ASSERT_EQUAL(BOHUN_PROBE_DEAD, bohun_probe_pulse(BOHUN_PROBE_OK, 5001, 5000));     /* 2026-11-09: the connect fine, the door dead */
+    TEST_ASSERT_EQUAL(BOHUN_PROBE_DEAD, bohun_probe_pulse(BOHUN_PROBE_BUSY, 7200000, 5000)); /* two hours of it, and busy is no excuse */
+    TEST_ASSERT_EQUAL(BOHUN_PROBE_DEAD, bohun_probe_pulse(BOHUN_PROBE_DEAD, 0, 5000));      /* a live pulse never forgives a dead port */
+    TEST_ASSERT_EQUAL(BOHUN_PROBE_BUSY, bohun_probe_pulse(BOHUN_PROBE_BUSY, 10, 5000));
+}
+
+static void test_radio_mute_needs_sends_no_acks_and_a_live_receiver(void)
+{
+    TEST_ASSERT_TRUE(bohun_radio_mute(50, 0, 48));    /* N2 on 2026-11-03: talking into the void, hearing everyone */
+    TEST_ASSERT_FALSE(bohun_radio_mute(50, 1, 48));   /* one ACK is a working transmitter */
+    TEST_ASSERT_FALSE(bohun_radio_mute(50, 0, 0));    /* hearing nobody: alone, or the whole radio - not a verdict */
+    TEST_ASSERT_FALSE(bohun_radio_mute(0, 0, 48));    /* nothing attempted: nothing to judge */
+    TEST_ASSERT_FALSE(bohun_radio_mute(50, 50, 48));
+}
+
+/* ---- the radio's unicast gate and recovery ladder: bounded model checks ---- */
+
+static void test_unicast_due_exhaustive(void)
+{
+    for (int known = 0; known <= 1; known++)
+    for (int disc = 0; disc <= 1; disc++)
+    for (uint32_t up = 0; up < 120; up++)
+    for (uint32_t seq = 0; seq < 120; seq++) {
+        bool due = bohun_unicast_due(known, disc, up, seq);
+        if (known || up < BOHUN_RADIO_BOOT_ALL_S) {
+            TEST_ASSERT_TRUE(due);                          /* a known peer, or our boot window: always */
+        } else if (!disc) {
+            TEST_ASSERT_FALSE(due);                         /* beacons never reach a stranger */
+        } else {
+            TEST_ASSERT_EQUAL(seq % BOHUN_RADIO_DISCOVERY_EVERY == 0, due);
+        }
+    }
+    /* any ten consecutive heartbeats carry exactly one discovery frame to a stranger */
+    for (uint32_t start = 0; start < 1000; start++) {
+        int n = 0;
+        for (uint32_t k = 0; k < BOHUN_RADIO_DISCOVERY_EVERY; k++) {
+            n += bohun_unicast_due(false, true, 1000, start + k);
+        }
+        TEST_ASSERT_EQUAL_INT(1, n);
+    }
+}
+
+static void test_unicast_due_ws_arithmetic(void)
+{
+    /* six peers, five present, WS absent: per ten heartbeats after boot, 50
+     * frames to the five and 1 to WS - it was 10 heartbeats + 1 beacon before */
+    int to_ws = 0, to_known = 0;
+    for (uint32_t seq = 101; seq <= 110; seq++) {
+        to_ws += bohun_unicast_due(false, true, 500, seq) + bohun_unicast_due(false, false, 500, seq);
+        to_known += 5 * bohun_unicast_due(true, true, 500, seq);
+    }
+    TEST_ASSERT_EQUAL_INT(1, to_ws);
+    TEST_ASSERT_EQUAL_INT(50, to_known);
+}
+
+static void test_radio_ladder_exhaustive_model_check(void)
+{
+    /* Every mute/healthy sequence of 14 windows, for every reboot budget 0..2
+     * and every budget already used 0..3, simulated the way the firmware runs
+     * it: a reboot clears the streak (RAM) and keeps the used count (RTC). */
+    enum { W = 14 };
+    for (uint32_t cap = 0; cap <= 2; cap++)
+    for (uint32_t used0 = 0; used0 <= 3; used0++)
+    for (uint32_t pat = 0; pat < (1u << W); pat++) {
+        uint32_t streak = 0, used = used0;
+        bool reinit_in_episode = false;
+        for (int w = 0; w < W; w++) {
+            bool mute = (pat >> w) & 1;
+            bohun_radio_step_t st = bohun_radio_ladder(mute, streak, used, cap);
+            if (!mute) {
+                TEST_ASSERT_EQUAL(BOHUN_RADIO_NONE, st.action);      /* a healthy window does nothing */
+                TEST_ASSERT_EQUAL_UINT32(0, st.streak);             /* and ends the episode */
+                reinit_in_episode = false;
+            } else {
+                TEST_ASSERT_EQUAL_UINT32(streak + 1, st.streak);
+                if (st.streak == 1) {
+                    TEST_ASSERT_EQUAL(BOHUN_RADIO_REINIT, st.action); /* the first answer is always the re-init */
+                }
+                if (st.streak == 2 && used < cap) {
+                    TEST_ASSERT_EQUAL(BOHUN_RADIO_REBOOT, st.action); /* 20 s of mute with budget: reboot */
+                }
+                if (st.streak >= BOHUN_RADIO_RETRY_EVERY && st.streak % BOHUN_RADIO_RETRY_EVERY == 0) {
+                    TEST_ASSERT_EQUAL(BOHUN_RADIO_REINIT, st.action); /* past the budget, retries never stop */
+                }
+                if (st.action == BOHUN_RADIO_REINIT) {
+                    reinit_in_episode = true;
+                }
+                if (st.action == BOHUN_RADIO_REBOOT) {
+                    TEST_ASSERT_TRUE(reinit_in_episode);              /* never a reboot before a re-init */
+                    TEST_ASSERT_TRUE(used < cap);                     /* never past the budget */
+                    used++;
+                    st.streak = 0;                                    /* the reboot clears RAM */
+                    reinit_in_episode = false;
+                }
+            }
+            streak = st.streak;
+        }
+        TEST_ASSERT_TRUE(used <= (used0 > cap ? used0 : cap));        /* the budget bounds reboots overall */
+    }
+}
+
+static void test_radio_ladder_saturates_never_wraps(void)
+{
+    bohun_radio_step_t st = bohun_radio_ladder(true, UINT32_MAX, 0, 2);
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, st.streak);                   /* a mute node never reads healthy */
+}
+
 static void test_pair_silent_client_never_spoke(void)
 {
     TEST_ASSERT_FALSE(bohun_pair_silent(false, 1000, 8999, 8000));  /* still inside the window */
@@ -746,7 +920,15 @@ int main(void)
     RUN_TEST(test_probe_fit_survives_49_day_wrap);
     RUN_TEST(test_probe_room_leaves_two_blocks_spare);
     RUN_TEST(test_probe_judge_admission_is_proof_of_life);
+    RUN_TEST(test_probe_pulse_a_stalled_splicer_is_dead_whatever_the_connect_says);
+    RUN_TEST(test_half_open_reap_stale_always_pressure_only_past_the_first_second);
+    RUN_TEST(test_radio_mute_needs_sends_no_acks_and_a_live_receiver);
+    RUN_TEST(test_unicast_due_exhaustive);
+    RUN_TEST(test_unicast_due_ws_arithmetic);
+    RUN_TEST(test_radio_ladder_exhaustive_model_check);
+    RUN_TEST(test_radio_ladder_saturates_never_wraps);
     RUN_TEST(test_pair_silent_client_never_spoke);
+    RUN_TEST(test_pair_trim_only_a_rested_pair_and_only_when_the_pool_is_tight);
     RUN_TEST(test_refusal_clip_terminates_and_fills_blanks);
     RUN_TEST(test_refusal_record_clips_every_field);
     RUN_TEST(test_refusal_dump_line_format);

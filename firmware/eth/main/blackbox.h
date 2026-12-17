@@ -29,6 +29,8 @@ enum {
     BBX_VARIANT  = 12,  /* D8: an OTA was REFUSED - wrong firmware variant */
     BBX_TEMPHI   = 13,  /* die temperature crossed a rack alarm line (edge-triggered) */
     BBX_SPLICE   = 14,  /* the splicer came up / its backend set changed */
+    BBX_RADIO    = 15,  /* the radio self-probe: this node went mute, or its radio came back */
+    BBX_STALL    = 16,  /* the tcpip thread paused for 3 s or more and came back - how long */
 };
 
 /* Log one event. Cheap-path safe: fixed stack buffer, one 64 B flash write under

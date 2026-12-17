@@ -17,7 +17,9 @@
 #include "freertos/task.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_netif.h"            /* esp_netif_tcpip_exec, for the idle trim's census */
 #include "lwip/ip4_addr.h"
+#include "lwip/priv/tcp_priv.h"   /* tcp_active_pcbs */
 #include "sdkconfig.h"
 #include "swarm.h"
 #include "swarm_identity.h"   /* swarm_self() - the solo backend wears our own id */
@@ -38,6 +40,12 @@
  * scanners hoarding slots and PCBs for the full idle window were what filled
  * the pool under the leader and tripped its self-probe. */
 #define SILENT_KILL_MS 8000
+/* THE IDLE TRIM (bohun_pair_trim has the rule and the incident). Four times a
+ * second the pair at rest longest is judged against the pool. The rest must
+ * outlast the page's own 3 s poll, so the connection a watching visitor is
+ * using never qualifies, and any answer a blade can still be working on. */
+#define TRIM_EVERY_MS 250
+#define TRIM_REST_MS  5000
 #define STATS_MS      5000
 #define ROSTER_MS     1000            /* backend table refresh cadence */
 #define FLUSH_MS      500             /* one side gone: how long to push what is still buffered */
@@ -64,6 +72,9 @@ typedef struct {
     bool     used;
     bool     connecting;
     bool     c_spoke;                 /* the client has sent at least one byte */
+    bool     resting;                 /* the backend had the last word: nobody is owed an answer */
+    uint32_t c_ip;                    /* the client, network order - for the probe's snapshot */
+    uint16_t c_port;
     int64_t  last_io_ms;
     int64_t  t_accept;
     int64_t  t_conn;                  /* backend connect completed */
@@ -111,7 +122,17 @@ static bool      s_active;
 static volatile bool s_drain_req;
 static const char *volatile s_drain_why;
 
-static uint32_t s_accepted, s_completed, s_refused, s_killed, s_timeouts;
+static uint32_t s_accepted, s_completed, s_refused, s_killed, s_timeouts, s_trimmed;
+/* What used to vanish without a trace: failed select() calls, pairs dropped
+ * because a socket number died under them, accept() failures. */
+static uint32_t s_sel_err, s_badfd, s_accept_err;
+static int s_sel_errno, s_accept_errno;
+/* THE PULSE: stamped when a loop turn runs to its end. The self-probe reads
+ * its age (bohun_probe_pulse) - a relay loop that stops turning must cost
+ * this blade the mask, and it never did before 2026-11-09. 32-bit ms: other
+ * tasks read it lock-free, a 64-bit store is two stores on Xtensa, and
+ * unsigned subtraction survives the 49-day wrap. */
+static volatile uint32_t s_turn_ms;
 /* Two rings: setup timings bank when the backend first speaks; lifetimes
  * bank at close. One ring froze the stats behind keep-alive connections. */
 #define PHASE_N 32
@@ -146,7 +167,14 @@ static void set_nodelay(int fd)
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
-typedef enum { END_DONE, END_ERR, END_REFUSED, END_TIMEOUT, END_SILENT } end_t;
+typedef enum { END_DONE, END_ERR, END_REFUSED, END_TIMEOUT, END_SILENT, END_BADFD, END_TRIM } end_t;
+
+/* Is this socket number dead - closed, and not (yet) anyone else's? lwIP
+ * answers any call on a free slot with EBADF. */
+static bool fd_dead(int fd)
+{
+    return fd < 0 || fcntl(fd, F_GETFL, 0) < 0;
+}
 
 static void safe_close(int *fd)
 {
@@ -196,6 +224,49 @@ static void pair_close(pair_t *p, end_t why)
     case END_REFUSED: s_refused++;   break;
     case END_TIMEOUT: s_timeouts++;  break;
     case END_SILENT:  s_timeouts++;  break;   /* the idle bucket; the backend goes unjudged */
+    case END_BADFD:   s_badfd++;     break;   /* a socket number died under us; the backend goes unjudged */
+    case END_TRIM:    s_trimmed++;   break;   /* at rest, and the pool needed its two blocks; the backend had answered */
+    }
+}
+
+/* What the pool cannot give a newcomer: lwIP evicts closing and TIME_WAIT
+ * blocks for one, and nothing else (tcp_alloc). On lwIP's own thread. */
+static esp_err_t pool_held_cb(void *ctx)
+{
+    uint16_t n = 0;
+    for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
+        if (p->state < FIN_WAIT_1 || p->state == CLOSE_WAIT) n++;
+    }
+    *(uint16_t *)ctx = n;
+    return ESP_OK;
+}
+
+/* THE IDLE TRIM. lwIP is asked for its count only once a pair has rested
+ * long enough to be taken from a full pool; then pairs go, longest rest
+ * first, until the reserve is back. A closed pair's two blocks move to
+ * FIN_WAIT_1, which lwIP does evict, so each trim returns two at once. */
+static void trim_idle(int64_t t)
+{
+    uint16_t held = CONFIG_LWIP_MAX_ACTIVE_TCP;   /* a full pool, until lwIP says otherwise */
+    bool asked = false;
+    for (;;) {
+        pair_t *rest = NULL;
+        for (int i = 0; i < MAX_PAIRS; i++) {
+            pair_t *p = &s_pairs[i];
+            if (!p->used || !p->resting || p->t_half) continue;
+            if (!rest || p->last_io_ms < rest->last_io_ms) rest = p;
+        }
+        if (!rest || !bohun_pair_trim(true, t - rest->last_io_ms, TRIM_REST_MS,
+                                      held, CONFIG_LWIP_MAX_ACTIVE_TCP)) {
+            return;
+        }
+        if (!asked) {
+            if (esp_netif_tcpip_exec(pool_held_cb, &held) != ESP_OK) return;
+            asked = true;
+            continue;                             /* judge it again, on the real count */
+        }
+        pair_close(rest, END_TRIM);
+        held = held > 2 ? (uint16_t)(held - 2) : 0;
     }
 }
 
@@ -401,13 +472,14 @@ static void splice_task(void *arg)
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
+    s_turn_ms = (uint32_t)now_ms();   /* the pulse starts when the door is ours */
     s_active = true;
     ESP_LOGI(TAG, "splicing :%d -> :%d across the roster (every blade runs this; "
                   "only the mask-wearer receives public traffic)",
              CONFIG_BOHUN_SPLICE_PORT, CONFIG_BOHUN_BACKEND_PORT);
     blackbox_event(BBX_SPLICE, 0, "splice up on :%d", CONFIG_BOHUN_SPLICE_PORT);
 
-    int64_t last_stats = now_ms(), last_roster = 0;
+    int64_t last_stats = now_ms(), last_roster = 0, last_trim = 0;
     for (;;) {
         int64_t t = now_ms();
         if (s_drain_req) {
@@ -461,6 +533,34 @@ static void splice_task(void *arg)
         struct timeval tv = { .tv_sec = 0, .tv_usec = 10000 };
         int r = select(maxfd + 1, &rd, &wr, NULL, &tv);
         if (r < 0) {
+            /* A FAILED select() IS NOT TRANSIENT. One dead socket number in
+             * the sets fails it for every pair on every turn, and a bare
+             * `continue` here left the leader accepting nobody and reaping
+             * nothing for two hours on 2026-11-09: a relay socket had been
+             * closed under us (serve.c, THE DOUBLE CLOSE). Find the pairs
+             * holding a dead number and drop them. The dead number is
+             * FORGOTTEN, never close()d - by now it may be another task's
+             * socket. Anything else that keeps select failing stops the
+             * pulse, and the self-probe takes it from there. */
+            s_sel_err++;
+            s_sel_errno = errno;
+            int dropped = 0;
+            for (int i = 0; i < MAX_PAIRS; i++) {
+                pair_t *p = &s_pairs[i];
+                if (!p->used) continue;
+                bool c_dead = fd_dead(p->cfd), b_dead = fd_dead(p->bfd);
+                if (!c_dead && !b_dead) continue;
+                if (c_dead) p->cfd = -1;
+                if (b_dead) p->bfd = -1;
+                pair_close(p, END_BADFD);
+                dropped++;
+            }
+            if (dropped) {
+                ESP_LOGE(TAG, "select failed (errno %d): dropped %d pair(s) holding a dead socket number",
+                         s_sel_errno, dropped);
+                blackbox_event(BBX_SPLICE, (uint16_t)s_sel_errno, "select e%d: %d dead-fd pair dropped",
+                               s_sel_errno, dropped);
+            }
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
@@ -475,6 +575,10 @@ static void splice_task(void *arg)
             /* Backlog drained - LEAVE, or the loop spins on a stale
              * FD_ISSET at 96% CPU and starves core 0. */
             if (c < 0) {
+                if (errno != EWOULDBLOCK && errno != EAGAIN) {
+                    s_accept_err++;              /* it used to vanish: no counter, no errno */
+                    s_accept_errno = errno;
+                }
                 break;
             }
             {
@@ -496,6 +600,9 @@ static void splice_task(void *arg)
                     p->backend_id = s_be[idx].id;
                     p->connecting = true;
                     p->c_spoke = false;
+                    p->resting = false;
+                    p->c_ip = from.sin_addr.s_addr;
+                    p->c_port = ntohs(from.sin_port);
                     p->used = true;
                     p->last_io_ms = now_ms();
                     p->t_accept = p->last_io_ms;
@@ -544,6 +651,9 @@ static void splice_task(void *arg)
                                FD_ISSET(p->bfd, &rd), &s_bytes_out);
             if (s_bytes_in != bi || s_bytes_out != bo) p->last_io_ms = t;
             if (s_bytes_in != bi) p->c_spoke = true;
+            /* a client that has asked is owed an answer; the answer puts the pair at rest */
+            if (s_bytes_in != bi) p->resting = false;
+            else if (s_bytes_out != bo) p->resting = true;
             if (s_bytes_out != bo && !p->t_first) {
                 p->t_first = t;                       /* backend spoke - bank the setup */
                 int si = (int)(s_ph_setup_n % PHASE_N);
@@ -583,6 +693,11 @@ static void splice_task(void *arg)
             }
         }
 
+        if (t - last_trim >= TRIM_EVERY_MS) {
+            last_trim = t;
+            trim_idle(t);
+        }
+
         if (t - last_stats >= STATS_MS) {
             last_stats = t;
 #if CONFIG_BOHUN_SPLICE_TEST
@@ -608,6 +723,7 @@ static void splice_task(void *arg)
                          (unsigned long long)(s_bytes_out >> 10));
             }
         }
+        s_turn_ms = (uint32_t)now_ms();   /* the pulse: this turn accepted, relayed and reaped */
     }
 }
 
@@ -635,6 +751,43 @@ void splice_drain(const char *why)
 }
 
 bool splice_is_up(void) { return s_active; }
+
+/* THE PAIR TABLE, as text, for the self-probe's snapshot: three stand-downs
+ * read "busy=5, nothing admitted" and the record never said what the five
+ * were. Racy by design - read from another task without a lock, integers
+ * only, diagnostics not accounting. */
+size_t splice_dump(char *out, size_t cap)
+{
+    size_t n = 0;
+    int64_t t = now_ms();
+#define SAPP(...) do { if (n < cap) { int _w = snprintf(out + n, cap - n, __VA_ARGS__); \
+                       n += (_w > 0) ? (size_t)_w : 0; if (n > cap) n = cap; } } while (0)
+    int active = 0;
+    for (int i = 0; i < MAX_PAIRS; i++) active += s_pairs[i].used;
+    SAPP("splice up=%d busy=%d acc=%lu done=%lu ref=%lu kill=%lu idle=%lu trim=%lu\n", s_active ? 1 : 0, active,
+         (unsigned long)s_accepted, (unsigned long)s_completed, (unsigned long)s_refused,
+         (unsigned long)s_killed, (unsigned long)s_timeouts, (unsigned long)s_trimmed);
+    SAPP(" turn %lldms ago | select failed %lu (errno %d) | dead-fd pairs %lu | accept failed %lu (errno %d)\n",
+         (long long)(uint32_t)((uint32_t)t - s_turn_ms), (unsigned long)s_sel_err, s_sel_errno, (unsigned long)s_badfd,
+         (unsigned long)s_accept_err, s_accept_errno);
+    for (int k = 0; k < s_nbe; k++) {
+        const uint8_t *b = (const uint8_t *)&s_be[k].ip;
+        SAPP(" be id=%u %u.%u.%u.%u%s benched=%d inflight=%d\n", s_be[k].id, b[0], b[1], b[2], b[3],
+             s_be[k].is_self ? " (self)" : "", benched(s_be[k].id, t) ? 1 : 0, inflight(s_be[k].id));
+    }
+    for (int i = 0; i < MAX_PAIRS; i++) {
+        const pair_t *p = &s_pairs[i];
+        if (!p->used) continue;
+        const uint8_t *c = (const uint8_t *)&p->c_ip;
+        SAPP(" #%d %u.%u.%u.%u:%u be=%u %s spoke=%d first=%d rest=%d age=%lldms idle=%lldms\n", i,
+             c[0], c[1], c[2], c[3], p->c_port, p->backend_id,
+             p->connecting ? "connecting" : ((p->c2b.eof || p->b2c.eof) ? "half-closed" : "relaying"),
+             p->c_spoke ? 1 : 0, p->t_first ? 1 : 0, p->resting ? 1 : 0,
+             (long long)(t - p->t_accept), (long long)(t - p->last_io_ms));
+    }
+#undef SAPP
+    return n;
+}
 
 bool splice_stats_get(splice_stats_t *out)
 {
@@ -665,5 +818,6 @@ bool splice_stats_get(splice_stats_t *out)
     out->p50_first_ms = pctl_n(s_ph_first, 50, s_ph_setup_n);
     out->p50_total_ms = pctl(s_ph_total, 50);
     out->p95_total_ms = pctl(s_ph_total, 95);
+    out->stall_ms = (uint32_t)now - s_turn_ms;
     return true;
 }

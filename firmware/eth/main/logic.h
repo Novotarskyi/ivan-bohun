@@ -300,6 +300,102 @@ static inline bohun_probe_t bohun_probe_judge(bohun_probe_t v, uint32_t admitted
     return v;
 }
 
+/* THE SPLICER'S PULSE joins the verdict last, where nothing can soften it. The
+ * probe connects to this blade's own TLS port; the public door belongs to the
+ * splicer, and on 2026-11-09 the leader's splicer accepted nobody for two
+ * hours behind a probe that kept passing. A relay loop that has not finished
+ * a turn for longer than limit_ms is serving nobody, whatever a connect says. */
+static inline bohun_probe_t bohun_probe_pulse(bohun_probe_t v, uint32_t stall_ms, uint32_t limit_ms)
+{
+    return stall_ms > limit_ms ? BOHUN_PROBE_DEAD : v;
+}
+
+/* THE HALF-OPEN REAPER's rule (serve.c sweeps, this decides). A SYN that never
+ * gets its ACK holds a control block and a place in its listener's backlog,
+ * and lwIP keeps both for 20 s. Judged for the OLDEST half-open of one
+ * listener, in lwIP's 500 ms slow ticks:
+ *  - stale: quiet 5 s. Its SYN-ACK has gone out three times; nobody is there.
+ *  - pressure: half-opens fill more than half the backlog and this one has
+ *    been quiet 1 s. 2026-11-18: a stream of about 3 SYNs a second per port
+ *    kept both backlogs full even with every half-open reaped at 5 s, and
+ *    the front door let visitors in only on a SYN retry. Under pressure the
+ *    oldest goes first, so the stream evicts itself and half the backlog
+ *    stays free for whoever knocks next.
+ * Never inside the first second: a real handshake completes in one round
+ * trip, and a burst of real visitors must not cost one of them its place. */
+#define BOHUN_HALF_OPEN_STALE_TICKS 10
+#define BOHUN_HALF_OPEN_FLOOR_TICKS 2
+static inline bool bohun_half_open_reap(uint32_t quiet_ticks, uint16_t half_open, uint16_t backlog)
+{
+    if (quiet_ticks >= BOHUN_HALF_OPEN_STALE_TICKS) {
+        return true;
+    }
+    return 2u * half_open > backlog && quiet_ticks >= BOHUN_HALF_OPEN_FLOOR_TICKS;
+}
+
+/* THE RADIO SELF-PROBE. Every heartbeat is a unicast the driver either
+ * delivers (an ACK came back) or does not. A node whose sends all fail while
+ * frames keep ARRIVING has a working receiver on the right channel with live
+ * peers in range: the fault is its own transmitter. N2 went mute this way on
+ * 2026-11-03, for twelve hours - it heard everyone, everyone marked it lost,
+ * and nothing on it could tell, because send results were never read.
+ * Over one window: sends attempted, none delivered, something received. */
+static inline bool bohun_radio_mute(uint32_t attempted, uint32_t delivered, uint32_t received)
+{
+    return attempted > 0 && delivered == 0 && received > 0;
+}
+
+/* WHOM TO UNICAST THIS HEARTBEAT. A peer never heard and never acknowledging
+ * one of our frames since we booted is not receiving us: the ledger names a
+ * member with no board behind it (WS, id 5 - every member sent it 95,000
+ * unanswerable unicasts a day), or one powered off. Each such frame holds a
+ * driver TX buffer through a full retry series and earns nothing. Known peers
+ * get every heartbeat and stay known for the whole boot, so a live link can
+ * never be starved by this rule; unknown ones get a discovery frame every
+ * BOHUN_RADIO_DISCOVERY_EVERY heartbeats, so a member that powers on is found
+ * within that many seconds; and during our first BOHUN_RADIO_BOOT_ALL_S
+ * everyone gets everything, so a booting member is heard by the whole fleet at
+ * once. discovery=false (the time beacon) reaches known peers only. */
+#define BOHUN_RADIO_DISCOVERY_EVERY 10
+#define BOHUN_RADIO_BOOT_ALL_S      30
+static inline bool bohun_unicast_due(bool known, bool discovery, uint32_t uptime_s, uint32_t seq)
+{
+    if (known || uptime_s < BOHUN_RADIO_BOOT_ALL_S) {
+        return true;
+    }
+    return discovery && seq % BOHUN_RADIO_DISCOVERY_EVERY == 0;
+}
+
+/* THE RECOVERY LADDER for the radio self-probe, one step per window. The first
+ * mute window of an episode re-initialises the WiFi driver, which frees and
+ * rebuilds its TX buffer pool - the allocation N1 lost on 2026-11-05, which
+ * esp_wifi_stop/start did not give back and a reboot did. A second mute window
+ * in a row reboots cleanly while the per-power-cycle budget lasts. Past the
+ * budget the node stays out of the election and retries the re-init every
+ * BOHUN_RADIO_RETRY_EVERY windows. A healthy window ends the episode. streak =
+ * mute windows in a row before this one (0 = healthy); reboots_used survives
+ * our own reboots, the streak does not. */
+typedef enum { BOHUN_RADIO_NONE, BOHUN_RADIO_REINIT, BOHUN_RADIO_REBOOT } bohun_radio_action_t;
+typedef struct { uint32_t streak; bohun_radio_action_t action; } bohun_radio_step_t;
+#define BOHUN_RADIO_RETRY_EVERY 6
+static inline bohun_radio_step_t bohun_radio_ladder(bool mute, uint32_t streak,
+                                                    uint32_t reboots_used, uint32_t reboot_cap)
+{
+    bohun_radio_step_t s = { 0, BOHUN_RADIO_NONE };
+    if (!mute) {
+        return s;
+    }
+    s.streak = streak < UINT32_MAX ? streak + 1 : streak;   /* saturate, never wrap to healthy */
+    if (s.streak == 1) {
+        s.action = BOHUN_RADIO_REINIT;
+    } else if (s.streak == 2 && reboots_used < reboot_cap) {
+        s.action = BOHUN_RADIO_REBOOT;
+    } else if (s.streak % BOHUN_RADIO_RETRY_EVERY == 0) {
+        s.action = BOHUN_RADIO_REINIT;
+    }
+    return s;
+}
+
 /* A relayed connection whose client has sent nothing since accept is not a
  * visitor: a browser's ClientHello follows the SYN within one round trip.
  * Past silent_ms it is a scanner or a half-open probe holding a relay slot
@@ -310,6 +406,24 @@ static inline bool bohun_pair_silent(bool client_spoke, int64_t accept_ms,
                                      int64_t now_ms, int64_t silent_ms)
 {
     return !client_spoke && now_ms - accept_ms > silent_ms;
+}
+
+/* THE IDLE TRIM. A keep-alive pair AT REST - the backend had the last word and
+ * the client has asked nothing since - holds two control blocks until the
+ * splicer's 30 s idle window closes it. 2026-11-25: one client's five resting
+ * pairs held ten of the pool's sixteen for 26 s, a SYN stream on port 80 held
+ * five more, the probe took the last, and the leader stood down behind a pool
+ * in which nobody was being served. While the pool cannot seat the probe (two
+ * blocks) AND one more visitor (two more), the pair at rest longest is closed
+ * once it has rested rest_ms. Never a pair that is owed an answer, and never
+ * without pressure: a resting connection that nobody needs the room of saves
+ * its visitor a handshake on the next request. held = blocks lwIP will not
+ * evict for a newcomer. */
+#define BOHUN_POOL_RESERVE 4
+static inline bool bohun_pair_trim(bool resting, int64_t idle_ms, int64_t rest_ms,
+                                   uint16_t held, uint16_t pool)
+{
+    return resting && idle_ms >= rest_ms && (uint32_t)held + BOHUN_POOL_RESERVE > pool;
 }
 
 /* THE REFUSAL SAMPLER. The per-kind tallies say HOW MANY 400s; nothing said
